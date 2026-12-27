@@ -1,0 +1,76 @@
+name: Update the dashboard
+
+on:
+  schedule:
+    - cron: "23 12 * * *"   # 5:53 pm in India, after the market closes
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests
+
+      # Prices and accounts from the last run, so that only new ones are fetched.
+      - uses: actions/cache/restore@v6
+        with:
+          path: my-data
+          key: data-${{ github.run_id }}
+          restore-keys: data-
+
+      - name: Read the market and build every page
+        run: python -m radar.publish out
+
+      - name: Add Python for the browser, used by Find stocks
+        run: |
+          npm pack pyodide@314.0.8 --silent
+          mkdir -p out/pyodide
+          tar xzf pyodide-314.0.8.tgz
+          cp package/pyodide.mjs package/pyodide.asm.mjs package/pyodide.asm.wasm package/python_stdlib.zip package/pyodide-lock.json out/pyodide/
+          du -sh out
+
+      - uses: actions/cache/save@v6
+        if: always() && hashFiles('my-data/radar.sqlite') != ''
+        with:
+          path: my-data
+          key: data-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Free GitHub accounts can only publish pages from a public repository.
+      - uses: actions/configure-pages@v6
+        if: ${{ !github.event.repository.private }}
+      - uses: actions/upload-pages-artifact@v5
+        if: ${{ !github.event.repository.private }}
+        with:
+          path: out
+          retention-days: 1
+      - id: deploy
+        if: ${{ !github.event.repository.private }}
+        uses: actions/deploy-pages@v5
+
+      # GitHub switches off daily runs after 60 days without a change to the code. This resets that clock.
+      - name: Keep the daily run switched on
+        if: github.event_name == 'schedule'
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/update.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
