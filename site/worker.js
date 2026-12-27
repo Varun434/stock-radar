@@ -1,45 +1,5 @@
-// Runs the question reader in the browser with Pyodide, away from the page so that nothing freezes.
+// Runs the question reader and the dummy trades in the browser with Pyodide, away from the page so that nothing freezes.
 import { loadPyodide } from "./pyodide/pyodide.mjs";
-
-const SETUP = `
-import gzip, json, sys, types
-from array import array
-sys.path.insert(0, "/app")
-import radar
-for missing in ("db", "yahoo"):  # the file and network parts, which are not needed here
-    module = types.ModuleType("radar." + missing)
-    sys.modules["radar." + missing] = module
-    setattr(radar, missing, module)
-from radar import config, screener
-
-stocks = {}
-
-def running(steps):
-    out, at = array("i"), 0
-    for n in steps:
-        at += n
-        out.append(at)
-    return out
-
-def add(market, packed):
-    rows = json.loads(gzip.decompress(packed.to_py()))
-    for x in rows:
-        for f in x["frames"].values():
-            f["tail"] = array("d", (v / 100 for v in f["tail"]))
-            f["days"] = running(f["days"])
-    stocks[market] = rows
-
-def answer(q, frame, market, nifty):
-    coin = market == "crypto"
-    spec = screener.parse(q[:500], frame, market)
-    rows = [x for x in stocks[market] if x["nifty"]] if nifty else stocks[market]
-    note = None
-    for g in spec["groups"]:
-        for f in g:
-            if f["f"] == "rsi_kept" and all(len(x["frames"][f["frame"]]["tail"]) < f["bars"] for x in rows):
-                note = "This shared version keeps about 2 years of daily and 5 years of weekly RSI for questions, so it cannot check a period that long. Try monthly RSI."
-    return json.dumps({"question": q, "frame": frame, "uses_frame": spec.get("uses_frame", False), "too_long": note, **screener.run(spec, rows, coin)})
-`;
 
 let ready = null;
 const loaded = new Map();
@@ -53,22 +13,50 @@ async function start(version) {
   const [py, code] = await Promise.all([loadPyodide(), get("code.json", version).then(r => r.json())]);
   py.FS.mkdirTree("/app/radar");
   for (const [name, text] of Object.entries(code)) py.FS.writeFile(`/app/radar/${name}.py`, text);
-  py.runPython(SETUP);
+  py.runPython("import sys; sys.path.insert(0, '/app'); from radar import browser");
   return py;
 }
 
-onmessage = async ({ data: { id, q, frame, market, nifty, version } }) => {
+const inside = (py, name, ...args) => py.globals.get("browser")[name](...args);
+const prices = new Map();  // symbols whose prices Python already holds
+
+async function loadPrices(py, symbol, version) {
+  const index = symbol.startsWith("^");
+  const path = index ? "index.json" : `rsi/daily/${encodeURIComponent(symbol.replaceAll("&", "_"))}.json`;
+  const r = await fetch(`data/${path}?v=${version}`);
+  if (r.status === 404) return;  // no longer listed, so its trades keep their last known figures
+  if (!r.ok) throw new Error("The prices could not be read. Check your internet connection and try again.");
+  inside(py, "add_prices", symbol, await r.text());
+}
+async function answer(py, { q, frame, market, nifty, version }) {
+  if (!loaded.has(market)) {
+    loaded.set(market, get(`${market}/screen.gz`, version).then(r => r.arrayBuffer()).then(b => inside(py, "add_stocks", market, new Uint8Array(b)))
+      .catch(e => { loaded.delete(market); throw e; }));
+  }
+  await loaded.get(market);
+  return inside(py, "answer", q, frame, market, nifty);
+}
+async function trade(py, { action, body, trades, amount, market, version }) {
+  const wanted = new Set([market === "crypto" ? "BTC-USD" : "^CRSLDX", ...trades.filter(t => !t.removed && t.symbol.endsWith("-USD") === (market === "crypto")).map(t => t.symbol)]);
+  if (body.symbol) wanted.add(body.symbol);
+  await Promise.all([...wanted].map(s => {
+    if (!prices.has(s)) prices.set(s, loadPrices(py, s, version).catch(e => { prices.delete(s); throw e; }));
+    return prices.get(s);
+  }));
+  let stock = null;
+  if (action === "buy") stock = await get(`stock/${encodeURIComponent(body.symbol.replaceAll("&", "_"))}.json`, version).then(r => r.text());
+  return inside(py, "trade", action, JSON.stringify(body), JSON.stringify(trades), amount, market, stock);
+}
+
+onmessage = async ({ data }) => {
+  const { id, kind, version } = data;
   try {
     ready ??= start(version).catch(e => { ready = null; throw e; });
-    const py = await ready;
-    if (!loaded.has(market)) {
-      loaded.set(market, get(`${market}/screen.gz`, version).then(r => r.arrayBuffer()).then(b => py.globals.get("add")(market, new Uint8Array(b)))
-        .catch(e => { loaded.delete(market); throw e; }));
-    }
-    await loaded.get(market);
-    postMessage({ id, result: JSON.parse(py.globals.get("answer")(q, frame, market, nifty)) });
+    const result = JSON.parse(await (kind === "trade" ? trade : answer)(await ready, data));
+    postMessage(result.problem_with_input ? { id, error: result.problem_with_input } : { id, result });
   } catch (e) {
     console.error(e);
-    postMessage({ id, error: e.name === "PythonError" ? "That question could not be checked. Try wording it another way." : e.message || "Something went wrong. Try again." });
+    postMessage({ id, error: e.name !== "PythonError" ? e.message || "Something went wrong. Try again."
+      : kind === "trade" ? "That did not work. Reload the page and try again." : "That question could not be checked. Try wording it another way." });
   }
 };

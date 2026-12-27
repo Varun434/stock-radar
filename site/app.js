@@ -74,14 +74,37 @@ async function findNames(q) {
 // Questions are read by the same Python code as in the app on a computer, run inside the browser.
 let worker = null, asks = 0;
 const waiting = new Map();
-function ask(q) {
+function work(kind, details) {
   if (!worker) {
     worker = new Worker("worker.js", { type: "module" });
     worker.onmessage = ({ data: d }) => { const w = waiting.get(d.id); waiting.delete(d.id); if (w) d.error ? w[1](new Error(d.error)) : w[0](d.result); };
-    worker.onerror = () => { for (const w of waiting.values()) w[1](new Error("Find stocks could not start in this browser. Try an up-to-date Chrome, Edge, Safari or Firefox.")); waiting.clear(); worker = null; };
+    worker.onerror = () => { for (const w of waiting.values()) w[1](new Error("This part could not start in this browser. Try an up-to-date Chrome, Edge, Safari or Firefox.")); waiting.clear(); worker = null; };
   }
-  return new Promise((yes, no) => { const id = ++asks; waiting.set(id, [yes, no]); worker.postMessage({ id, q, frame, market, nifty: onlyNifty(), version: Math.round(meta.updated) }); });
+  return new Promise((yes, no) => { const id = ++asks; waiting.set(id, [yes, no]); worker.postMessage({ id, kind, market, version: Math.round(meta.updated), ...details }); });
 }
+const ask = q => work("ask", { q, frame, nifty: onlyNifty() });
+
+// Dummy trades live only in this browser. Each change reads them afresh, so that two open tabs cannot undo each other.
+const NO_ROOM = "This browser does not allow saving, so trades cannot be kept. Private windows often do this.";
+function savedTrades() {
+  let raw;
+  try { raw = localStorage.getItem("trades"); } catch { throw new Error(NO_ROOM); }
+  try { const all = JSON.parse(raw || "[]"); if (Array.isArray(all)) return all; } catch { /* reported below */ }
+  throw new Error("The trades saved in this browser could not be read.");
+}
+let turn = Promise.resolve();
+function tradeWork(action, body = {}) {
+  const side = market;
+  const run = async () => {
+    const all = savedTrades(), { trades, ...result } = await work("trade", { market: side, action, body, trades: all, amount: amountFor(side) });
+    if (trades) try { localStorage.setItem("trades", JSON.stringify(trades)); } catch { throw new Error(NO_ROOM); }
+    return result;
+  };
+  const next = turn.then(() => navigator.locks ? navigator.locks.request("trades", run) : run());
+  turn = next.catch(() => {});
+  return next;
+}
+const amountFor = side => { try { const n = +localStorage.getItem("amount-" + side); if (n > 0) return n; } catch { /* the usual amount */ } return side === "crypto" ? 100 : 10000; };
 const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
 const inr2 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dollars = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
@@ -207,7 +230,7 @@ async function lowsPage() {
     box.replaceChildren(...[
       rows.length ? h("div", { class: "scroll" }, h("table", {},
         h("thead", {}, h("tr", {}, cols.map(([k, name, c]) => h("th", { class: c, scope: "col", "aria-sort": k && v.sort === k ? (v.dir > 0 ? "ascending" : "descending") : null },
-          k ? h("button", { onclick: () => { v.dir = v.sort === k ? -v.dir : k === "score" ? -1 : 1; v.sort = k; draw(); } }, name, v.sort === k ? (v.dir > 0 ? " ↑" : " ↓") : "") : name)))),
+          k ? h("button", { onclick: () => { v.dir = v.sort === k ? -v.dir : k === "score" ? -1 : 1; v.sort = k; draw(); } }, name, v.sort === k ? (v.dir > 0 ? " ↑" : " ↓") : "") : name)), buyHead())),
         h("tbody", {}, shown.map(r => h("tr", {},
           who(r, "lows", "RSI history"),
           h("td", { class: "r" }, h("strong", {}, one(r.rsi))),
@@ -217,7 +240,7 @@ async function lowsPage() {
           h("td", {}, h("span", { class: "num nowrap" }, barDate(r.record_date, data.frame)), r.suspect ? h("span", { class: "soft small", title: "A large one-day price fall came just before this low. Open the stock to see it." }, " *") : null),
           h("td", { class: "r opt" }, price(r.record_price)),
           h("td", { class: "r" }, price(r.price)),
-          h("td", { class: "r" }, scoreTag(r.score))))))) :
+          h("td", { class: "r" }, scoreTag(r.score)), h("td", { class: "r" }, buyButton(r))))))) :
         h("p", { class: "pad soft" }, v.only === "near" ? `No ${M.one} is within ${data.near_points} points of its all-time low RSI right now.` : `No ${M.many} match these filters.`),
       rows.length > shown.length ? h("div", { class: "more" }, h("button", { onclick: () => { v.show += 100; draw(); } }, "Show more")) : null].filter(Boolean));
     $("#count").textContent = `${rows.length} ${M.many}`;
@@ -350,7 +373,7 @@ function answer(d) {
   let shown = 25;
   const body = h("tbody", {}), more = h("div", { class: "more" });
   const fill = () => {
-    body.replaceChildren(...d.rows.slice(0, shown).map(r => h("tr", {}, who(r), h("td", { class: "opt soft small" }, r.sector), d.columns.map((c, i) => cell(r.values[i], c)), h("td", { class: "r" }, price(r.price)), h("td", { class: "r" }, scoreTag(r.score)))));
+    body.replaceChildren(...d.rows.slice(0, shown).map(r => h("tr", {}, who(r), h("td", { class: "opt soft small" }, r.sector), d.columns.map((c, i) => cell(r.values[i], c)), h("td", { class: "r" }, price(r.price)), h("td", { class: "r" }, scoreTag(r.score)), h("td", { class: "r" }, buyButton(r)))));
     more.replaceChildren(h("button", { onclick: () => { shown += 100; fill(); } }, `Show more (${Math.max(0, d.rows.length - shown)} left)`));
     more.hidden = shown >= d.rows.length;
   };
@@ -361,7 +384,7 @@ function answer(d) {
       d.understood.length ? h("ul", {}, d.understood.map((g, i) => h("li", {}, i ? h("strong", {}, "or ") : null, g.join(", and ")))) : null,
       h("p", { class: "soft small", style: "margin-top:8px" }, `${d.sorted_by}. Checked ${inr.format(d.checked)} ${M.many}.`, d.unknown ? ` ${d.unknown} left out because the figures needed are missing.` : "")),
     d.ignored.length ? h("p", { class: "note warn", style: "border-radius:0" }, h("strong", {}, "Not used: "), d.ignored.map(w => `“${w}”`).join(", "), ". These results do not take that into account.") : null,
-    d.rows.length ? [h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, M.One), h("th", { scope: "col", class: "opt" }, M.group), d.columns.map(c => h("th", { scope: "col", class: c.unit === "list" ? null : "r" }, c.label, c.unit === "list" ? " (₹ crore)" : "")), h("th", { scope: "col", class: "r" }, "Price"), h("th", { scope: "col", class: "r" }, "Score before news"))), body)), more]
+    d.rows.length ? [h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, M.One), h("th", { scope: "col", class: "opt" }, M.group), d.columns.map(c => h("th", { scope: "col", class: c.unit === "list" ? null : "r" }, c.label, c.unit === "list" ? " (₹ crore)" : "")), h("th", { scope: "col", class: "r" }, "Price"), h("th", { scope: "col", class: "r" }, "Score before news"), buyHead())), body)), more]
       : h("p", { class: "pad soft" }, `No ${M.one} meets all of these. `, d.hint || "Try loosening one of them.")));
   return h("section", { class: "turn" }, out);
 }
@@ -402,7 +425,7 @@ function finder(open = r => { location.hash = "#/stock/" + encodeURIComponent(r.
     oninput: () => { clearTimeout(timer); timer = setTimeout(look, 160); },
     onkeydown: e => {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); if (rows.length) { at = (at + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length; mark(); } }
-      if (e.key === "Enter") { if (rows.length) open(rows[Math.max(0, at)]); else look(true); }
+      if (e.key === "Enter") { e.preventDefault(); if (rows.length) open(rows[Math.max(0, at)]); else look(true); }
       if (e.key === "Escape") hide();
     }, onblur: () => setTimeout(hide, 150) });
   const hide = () => { list.hidden = true; input.setAttribute("aria-expanded", "false"); };
@@ -468,7 +491,7 @@ function analysisView(d) {
   const n = d.news;
   return h("div", { class: "stack" },
     h("div", { class: "head" }, h("div", {}, h("h1", {}, d.name), h("p", {}, `${d.code}, ${d.sector}. ${price(d.price)} on ${date(d.as_of)}.`)),
-      h("div", { class: "acts" }, h("a", { class: "button", href: "#/lows/" + encodeURIComponent(d.symbol) }, "RSI history"))),
+      h("div", { class: "acts" }, h("a", { class: "button", href: "#/lows/" + encodeURIComponent(d.symbol) }, "RSI history"), buyButton(d, "main"))),
     h("section", { class: "panel verdict" },
       h("div", {}, h("h2", { class: "soft" }, "Overall score"), sc.score == null ? h("p", { style: "margin-top:10px" }, "Not enough data for a score.") :
         [h("div", { class: "score", style: "margin-top:8px" }, h("strong", {}, sc.score), h("span", { class: "soft" }, "out of 100")), bands(sc.score)],
@@ -502,6 +525,189 @@ async function stockPage(symbol) {
   return top;
 }
 
+// --- page 4: dummy trades --------------------------------------------------
+
+let toastTimer;
+function toast(text, ...actions) {
+  const box = $("#toast");
+  clearTimeout(toastTimer);
+  box.replaceChildren(h("span", {}, text), ...actions.map(([label, fn]) => h("button", { class: "text", onclick: async () => {
+    box.hidden = true;
+    try { await fn(); } catch (e) { toast(e.message); }
+  } }, label)));
+  box.hidden = false;
+  toastTimer = setTimeout(() => { box.hidden = true; }, 9000);
+}
+const many = n => isCoin() ? amountOf(n) : `${amountOf(n)} ${n === 1 ? "share" : "shares"}`;
+const change = (t, action, body = {}) => tradeWork(action, { ...body, id: t.id });
+const buyHead = () => h("th", { scope: "col", class: "r" }, "Dummy buy");
+// One click records a dummy buy at the last closing price.
+const buyButton = (r, cls = "buy") => {
+  const b = h("button", { class: cls, title: "Dummy buy. No real order is placed.", "aria-label": `Dummy buy ${r.name}`, onclick: async () => {
+    b.disabled = true;
+    if (!worker) toast("Getting ready. The first dummy buy takes a few seconds…");
+    try {
+      const { trade: t } = await tradeWork("buy", { symbol: r.symbol });
+      toast(`Dummy buy: ${many(t.shares)} of ${t.name} at the last closing price, ${price(t.buy_price)}.`, ["Undo", async () => { await change(t, "remove"); toast(`Removed the dummy buy of ${t.name}.`); }], ["My trades", () => { location.hash = "#/trades"; }]);
+    } catch (e) { toast(e.message); }
+    b.disabled = false;
+  } }, cls === "main" ? "Dummy buy" : "Buy");
+  return b;
+};
+
+const money = v => v == null ? "–" : (v < 0 ? "−" : v > 0 ? "+" : "") + (isCoin() ? "$" + (Math.abs(v) >= 1000 ? dollars : cents).format(Math.abs(v)) : "₹" + inr.format(Math.abs(v)));
+const tone = v => v == null || Math.abs(v) < .005 ? "soft" : v > 0 ? "up" : "down";
+const KINDS = [["all", "All"], ["live", "Live"], ["past", "Past dates"]];
+let tradeKind = "all", tradesRefresh = () => {};
+
+// Trades are dated in India time everywhere, as the prices are.
+const marketDay = () => new Date(Date.now() + 5.5 * 36e5).toISOString().slice(0, 10);
+// Asks for a date, price and number of shares. Used to add, change and sell.
+function tradeForm({ symbol, name, sell, trade, done, cancel }) {
+  const day = h("input", { type: "date", id: "t-date", max: marketDay(), min: sell ? trade.buy_date : null, value: trade && !sell ? trade.buy_date : marketDay() });
+  const cost = h("input", { type: "number", id: "t-price", min: 0, step: "any", inputmode: "decimal", value: trade && !sell ? plain(trade.buy_price) : null });
+  const count = h("input", { type: "number", id: "t-shares", min: isCoin() ? 0 : 1, max: sell ? trade.shares : null, step: "any", inputmode: isCoin() ? "decimal" : "numeric", value: trade ? trade.shares : null });
+  const note = sell ? null : h("input", { type: "text", id: "t-note", maxlength: 500, value: trade?.note, placeholder: "Such as: weekly RSI at its lowest ever" });
+  const hint = h("p", { class: "soft small", role: "status" }), msg = h("p", { class: "error", role: "alert" }), go = h("button", { class: "main", type: "submit" }, sell ? "Record sale" : trade ? "Save changes" : "Add dummy buy");
+  let found = null, mine = 0, typed = Boolean(trade && !sell), counted = Boolean(trade);  // what the person typed is kept when the date changes
+  function total() {
+    const p = +cost.value, n = +count.value;
+    hint.textContent = [found && (found.day === day.value ? `Closing price on ${date(found.day)}: ${price(found.price)}.` : `Last closing price by then, on ${date(found.day)}: ${price(found.price)}.`),
+      p && n ? sell ? `Profit or loss: ${money((p - trade.buy_price) * n)}.` : `Total: ${price(p * n)}.` : ""].filter(Boolean).join(" ");
+  }
+  async function look() {
+    const ask = ++mine;
+    if (!day.value) return;
+    msg.textContent = "";
+    try {
+      const f = await tradeWork("price", { symbol, date: day.value });
+      if (ask !== mine) return;
+      found = f;
+      if (!typed) cost.value = f.price;
+      if (!counted) { const n = amountFor(market) / f.price; count.value = isCoin() ? +n.toPrecision(6) : Math.max(1, Math.floor(n)); }
+    } catch (e) { if (ask !== mine) return; found = null; if (!typed) cost.value = ""; msg.textContent = e.message; }
+    total();
+  }
+  day.addEventListener("change", look);
+  cost.addEventListener("input", () => { typed = cost.value !== ""; total(); });
+  count.addEventListener("input", () => { counted = count.value !== ""; total(); });
+  look();
+  const field = (label, input) => h("div", { class: "field" }, h("label", { for: input.id }, label), input);
+  return h("form", { class: "tradeform", onsubmit: async e => {
+    e.preventDefault();
+    go.disabled = true; msg.textContent = "";
+    // The close is sent as no price, so that nothing is lost to rounding.
+    const body = { date: day.value, shares: count.value, price: typed ? cost.value : null };
+    if (note) body.note = note.value;
+    try { await (trade ? change(trade, sell ? "sell" : "edit", body) : tradeWork("buy", { ...body, symbol })); done(); }
+    catch (x) { msg.textContent = x.message; go.disabled = false; }
+  } }, h("h3", {}, name), h("div", { class: "row" }, field(sell ? "Sold on" : "Bought on", day), field(`Price per ${M.unit} (${M.sign})`, cost), field(isCoin() ? "Number of coins" : "Shares", count)),
+    note ? field("Why you bought it (optional)", note) : null, hint, msg, h("div", { class: "acts" }, go, h("button", { type: "button", onclick: cancel }, "Cancel")));
+}
+function openDialog(title, options) {
+  const box = h("dialog", { "aria-label": title, onclose: () => box.remove() });
+  box.append(h("h2", {}, title), tradeForm({ ...options, cancel: () => box.close(), done: () => { box.close(); tradesRefresh(); } }));
+  document.body.append(box);
+  box.showModal();
+}
+
+function trackRecord(d) {
+  const t = d.totals, tile = (label, value, cls, sub) => h("div", {}, h("dt", {}, label), h("dd", { class: cls }, value), sub ? h("span", { class: "soft small" }, sub) : null);
+  return h("dl", { class: "tiles" },
+    tile("Total profit or loss", money(t.profit), tone(t.profit), t.profit_pct == null ? "" : `${pct(t.profit_pct)} on the money used`),
+    tile("Still holding", money(t.open_profit), tone(t.open_profit), t.open ? `${price(t.invested)} is now worth ${price(t.worth)}` : "Nothing held"),
+    tile("Booked from sales", money(t.booked), tone(t.booked), t.sold ? `${t.sold} sold, held ${Math.round(t.average_held)} days on average` : "Nothing sold yet"),
+    tile("Winning sales", t.win_rate == null ? "–" : pct(t.win_rate, false), "", t.sold ? `${t.won} of ${t.sold}. ${[t.average_win != null && `Average win ${pct(t.average_win)}.`, t.average_loss != null && `Average loss ${pct(t.average_loss)}.`].filter(Boolean).join(" ")}` : "Shows after your first sale"),
+    tile(isCoin() ? "Against Bitcoin" : "Against the Nifty 500", money(t.ahead), tone(t.ahead), t.ahead == null ? `${M.index} prices not read yet` : `The same money in ${isCoin() ? "Bitcoin" : "the index"}: ${money(t.index_profit)}`));
+}
+// Which conditions at the time of buying led to profits.
+const RSI_BANDS = [["Below 30", 0, 30], ["30 to 40", 30, 40], ["40 to 60", 40, 60], ["Above 60", 60, 101]];
+const SCORE_BANDS = [["Below 45", 0, 45], ["45 to 59", 45, 60], ["60 to 74", 60, 75], ["75 and above", 75, 101]];
+function whatWorked(rows) {
+  const box = h("div", {});
+  const table = (title, bandsOf, key) => {
+    const groups = bandsOf.map(([label, from, to]) => [label, rows.filter(r => r[key] != null && r[key] >= from && r[key] < to)]).filter(g => g[1].length);
+    return groups.length ? h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, [title, "Trades", "In profit", "Average result"].map((x, i) => h("th", { scope: "col", class: i ? "r" : null }, x)))),
+      h("tbody", {}, groups.map(([label, g]) => { const avg = g.reduce((a, r) => a + r.profit_pct, 0) / g.length;
+        return h("tr", {}, h("td", {}, label), h("td", { class: "r" }, g.length), h("td", { class: "r" }, `${g.filter(r => r.profit > 0).length} of ${g.length}`), h("td", { class: "r " + tone(avg) }, pct(avg))); })))) : null;
+  };
+  const draw = () => box.replaceChildren(h("div", { class: "two tight" }, [table(`${FRAMES[frame].name} RSI when bought`, RSI_BANDS, "rsi_" + frame[0]), table("Score when bought", SCORE_BANDS, "score")].filter(Boolean)));
+  draw();
+  return h("section", { class: "panel" }, h("div", { class: "read partline" }, h("div", {}, h("h2", {}, "What worked"), h("p", { class: "soft small" }, "Sold and held trades together. A handful of trades can be luck. The score is known only for buys made on the day.")), frameButtons(draw)), box);
+}
+function profitChart(d) {
+  const t = d.timeline;
+  if (!t || t.days.length < 2) return null;
+  const rupees = v => isCoin() ? (v < 0 ? "−" : "") + axis(Math.abs(v)) : (v < 0 ? "−" : "") + "₹" + (Math.abs(v) >= 1e5 ? (Math.abs(v) / 1e5).toFixed(1) + "L" : inr.format(Math.abs(v)));
+  const chart = lineChart({ days: t.days, values: t.mine, second: t.index, height: 240, format: rupees, label: "Total profit or loss over time", onHover: (i, e) => {
+    chart.point(i);
+    if (i == null) return hideTip();
+    showTip(e.clientX, e.clientY, h("div", { class: "soft" }, date(isoDay(t.days[i]))), h("div", {}, h("b", {}, money(t.mine[i])), " your trades"), h("div", {}, h("b", {}, money(t.index[i])), " " + M.index));
+  } });
+  return h("section", { class: "panel pad" }, h("div", { class: "partline" }, h("h2", {}, "Profit or loss over time"), h("div", {}, h("span", { class: "key" }, h("i"), "Your trades"), h("span", { class: "key" }, h("i", { class: "secondkey" }), `Same money in ${isCoin() ? "Bitcoin" : "the Nifty 500"}`))), chart);
+}
+function tradeTables(d) {
+  const held = d.rows.filter(r => !r.sell_date), sold = d.rows.filter(r => r.sell_date).sort((a, b) => b.sell_date.localeCompare(a.sell_date) || b.id - a.id);
+  const result = r => h("td", { class: "r" }, h("strong", { class: tone(r.profit) }, money(r.profit)), h("span", { class: "under " + tone(r.profit) }, pct(r.profit_pct)));
+  const versus = r => h("td", { class: "r opt" }, r.index_pct == null ? "–" : h("span", { class: tone(r.profit_pct - r.index_pct), title: `${M.index}: ${pct(r.index_pct)}` }, pct(r.profit_pct - r.index_pct)));
+  const act = (label, fn, r) => h("button", { class: "small-button", "aria-label": `${label} ${r.name}`, onclick: async () => { try { await fn(); } catch (e) { toast(e.message); } } }, label);
+  const removeIt = r => act("Remove", async () => { await change(r, "remove"); await tradesRefresh(); toast(`Removed ${r.name}.`, ["Undo", async () => { await change(r, "restore"); await tradesRefresh(); }]); }, r);
+  const stockCell = r => { const td = who(r); td.append(...[r.past ? h("span", {}, "Past dates") : null, r.note ? h("span", { class: "why" }, r.note) : null, r.fall ? h("span", { class: "why" }, `Fell over 25% in one day, on ${date(r.fall)}. That can be a split-off the free prices missed.`) : null].filter(Boolean)); return td; };
+  const table = (title, heads, rows, empty) => h("section", { class: "panel" }, h("div", { class: "read" }, h("h2", {}, title)), rows.length ? h("div", { class: "scroll" }, h("table", {},
+    h("thead", {}, h("tr", {}, heads.map(([x, c]) => h("th", { scope: "col", class: c }, x)))), h("tbody", {}, rows))) : h("p", { class: "pad soft" }, empty));
+  return [
+    table("Holding now", [[M.One], ["Bought on"], [M.units[0].toUpperCase() + M.units.slice(1), "r"], ["Buying price", "r"], ["Price now", "r"], ["Profit or loss", "r"], ["Against " + M.index, "r opt"], ["Days held", "r opt"], ["Actions", "r"]],
+      held.map(r => h("tr", {}, stockCell(r), h("td", { class: "num nowrap" }, date(r.buy_date)), h("td", { class: "r" }, amountOf(r.shares)), h("td", { class: "r" }, price(r.buy_price)), h("td", { class: "r" }, price(r.price)), result(r), versus(r), h("td", { class: "r opt" }, r.held),
+        h("td", {}, h("div", { class: "acts end" }, act("Sell", () => openDialog("Record a dummy sale", { symbol: r.symbol, name: r.name, trade: r, sell: true }), r), act("Edit", () => openDialog("Change this trade", { symbol: r.symbol, name: r.name, trade: r }), r), removeIt(r))))),
+      `Nothing here yet. Press Buy beside any ${M.one}, or add one above.`),
+    sold.length ? table("Sold", [[M.One], ["Bought on"], ["Sold on"], [M.units[0].toUpperCase() + M.units.slice(1), "r"], ["Buying price", "r"], ["Selling price", "r"], ["Profit or loss", "r"], ["Against " + M.index, "r opt"], ["Days held", "r opt"], ["Actions", "r"]],
+      sold.map(r => h("tr", {}, stockCell(r), h("td", { class: "num nowrap" }, date(r.buy_date)), h("td", { class: "num nowrap" }, date(r.sell_date)), h("td", { class: "r" }, amountOf(r.shares)), h("td", { class: "r" }, price(r.buy_price)), h("td", { class: "r" }, price(r.sell_price)), result(r), versus(r), h("td", { class: "r opt" }, r.held),
+        h("td", {}, h("div", { class: "acts end" }, act("Undo sale", async () => { await change(r, "reopen"); await tradesRefresh(); }, r), removeIt(r)))))) : null];
+}
+const tradesCsv = rows => saveCsv(`${today()}-${M.file}trades`, [[M.One, "Code", "Status", "Bought on", "Buying price", isCoin() ? "Coins" : "Shares", "Sold on", "Price now or sold at", "Profit or loss", "Profit or loss %", M.index + " %", "Days held", "Daily RSI when bought", "Weekly RSI when bought", "Monthly RSI when bought", "Score when bought", "Past dates", "Note"],
+  ...rows.map(r => [r.name, r.code, r.sell_date ? "Sold" : "Holding", r.buy_date, plain(r.buy_price), r.shares, r.sell_date, plain(r.price), r.profit.toFixed(2), r.profit_pct.toFixed(2), r.index_pct?.toFixed(2), r.held, r.rsi_d?.toFixed(1), r.rsi_w?.toFixed(1), r.rsi_m?.toFixed(1), r.score, r.past ? "Yes" : "No", r.note])]);
+
+async function tradesPage() {
+  const box = h("div", { class: "stack" }), stamp = h("p", { class: "soft small", role: "status" });
+  let data = null, asked = 0;
+  const csv = h("button", { onclick: () => tradesCsv(data.rows) }, "Download CSV");
+  function draw(d) {
+    data = d;
+    csv.disabled = !d.rows.length;
+    stamp.textContent = d.problem || (d.as_of ? `Closing prices from ${date(d.as_of)}. Profit and loss change once a day, when the dashboard updates.` : "");
+    box.replaceChildren(...[d.count ? trackRecord(d) : null, d.rows.length ? profitChart(d) : null, tradeTables(d), d.rows.length > 2 ? whatWorked(d.rows) : null].flat().filter(Boolean));
+  }
+  tradesRefresh = async () => {
+    const mine = ++asked, d = await tradeWork("view", { kind: tradeKind }).catch(e => { stamp.textContent = e.message; });
+    if (d && mine === asked) draw(d);
+  };
+  const pickKind = h("div", { class: "ranges", role: "group", "aria-label": "Which trades to show" }, KINDS.map(([key, label]) => h("button", { type: "button", "aria-pressed": String(key === tradeKind), onclick: async e => {
+    tradeKind = key;
+    for (const b of e.target.parentNode.children) b.setAttribute("aria-pressed", String(b === e.target));
+    const mine = ++asked, d = await tradeWork("view", { kind: key }).catch(x => { stamp.textContent = x.message; });
+    if (d && mine === asked) draw(d);
+  } }, label)));
+  const adding = h("div", {});
+  const search = () => adding.replaceChildren(finder(r => {
+    adding.replaceChildren(tradeForm({ symbol: r.symbol, name: r.name, cancel: search, done: () => { search(); toast(`Added ${r.name}.`); tradesRefresh(); } }));
+    $("#t-date").focus();
+  }));
+  search();
+  const amount = h("input", { type: "number", id: "t-amount", min: isCoin() ? 1 : 100, step: isCoin() ? 10 : 100, value: amountFor(market), style: "width:130px", onchange: () => {
+    const least = isCoin() ? 1 : 100, n = Math.min(1e9, Math.max(least, Math.floor(+amount.value) || least));
+    amount.value = n;
+    try { localStorage.setItem("amount-" + market, n); toast(`Each Buy click now uses about ${price(n)}.`); } catch { toast(NO_ROOM); }
+  } });
+  box.append(h("p", { class: "soft" }, worker ? "Reading your trades…" : "Getting ready. This takes a few seconds the first time…"));
+  csv.disabled = true;
+  tradesRefresh().then(() => { if (!data) box.replaceChildren(); });
+  return h("div", { class: "stack" },
+    h("div", { class: "head" }, h("div", {}, h("h1", {}, "My trades"), h("p", {}, "Practise with dummy trades and see if you would have made money. No real money is used and no order is placed. Your trades are saved only in this browser, so nobody else can see them.")), h("div", { class: "acts" }, pickKind, csv)),
+    h("section", { class: "panel pad" }, h("h2", {}, `Add a ${M.one}`), h("p", { class: "soft small", style: "margin:4px 0 14px" }, "Use today's date, or a past one to backtest: record the buy, then sell it on a later date. A Buy click uses the last closing price. To use the price you see right now, add the trade here and type it in."), adding,
+      h("div", { class: "framepick", style: "margin-top:16px" }, h("label", { for: "t-amount" }, `Each Buy click uses about ${M.sign}`), amount)),
+    stamp, box, h("p", { class: "soft small" }, (isCoin() ? "Exchange fees and taxes" : "Brokerage, taxes and dividends") + " are not counted. “Live” trades were recorded on the day. “Past dates” were picked with hindsight, so they say less about skill. Clearing this browser's data erases your trades, and Safari can erase them if you stay away for a week, so download the CSV now and then."));
+}
+
 // --- shell -----------------------------------------------------------------
 
 let ticket = 0;
@@ -511,6 +717,7 @@ function pickMarket(key) {
   document.querySelectorAll("[data-market]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.market === key)));
   $("nav [data-page=ask]").textContent = `Find ${M.many}`;
   $("nav [data-page=stock]").textContent = `${M.One} analysis`;
+  $("#toast").hidden = true;
 }
 document.querySelectorAll("[data-market]").forEach(b => b.addEventListener("click", () => {
   if (b.dataset.market === market) return;
@@ -525,10 +732,10 @@ async function route(stay) {
   try { arg = raw && decodeURIComponent(raw); } catch { /* a broken link, shown as not found */ }
   const side = arg && (arg.endsWith("-USD") ? "crypto" : "stocks");
   if (side && side !== market) pickMarket(side);
-  page = ["lows", "ask", "stock"].includes(name) ? name : "lows";
+  page = ["lows", "ask", "stock", "trades"].includes(name) ? name : "lows";
   document.querySelectorAll("nav a").forEach(a => a.dataset.page === page ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   let view;
-  try { view = await (page === "ask" ? askPage() : page === "stock" ? stockPage(arg) : arg ? lowsDetail(arg) : lowsPage()); }
+  try { view = await (page === "ask" ? askPage() : page === "stock" ? stockPage(arg) : page === "trades" ? tradesPage() : arg ? lowsDetail(arg) : lowsPage()); }
   catch (e) { view = failed(e); }
   if (mine !== ticket) return;
   main.replaceChildren(...[view].flat());

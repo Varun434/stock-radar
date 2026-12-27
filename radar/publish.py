@@ -23,7 +23,7 @@ SITE = config.HERE.parent / "site"
 NSE_LIST = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 NSE_COPY = config.HERE / "data" / "nse.csv"
 SECTORS = config.HERE / "data" / "sectors.json"  # NSE code to sector, for stocks outside the Nifty 500
-IN_BROWSER = ("__init__", "config", "facts", "rsi", "screener")  # what Find stocks runs inside the visitor's browser
+IN_BROWSER = ("__init__", "config", "facts", "rsi", "screener", "trades", "browser")  # what Find stocks and My trades run inside the visitor's browser
 KEEP_BARS = {"daily": 520, "weekly": 270, "monthly": 400}  # RSI history sent to Find stocks
 QUIET_DAYS = 14      # not traded for this long: left out of the lists, though its page still opens
 OLD_NEWS = 4 * DAY   # headlines kept from an earlier run when the feed does not answer
@@ -175,6 +175,7 @@ def rsi_history(x, frame, days, closes):
         found.append(slim({"i": i, "date": yahoo.day_to_iso(b.days[i]), "rsi": b.rsi[i], "price": b.closes[i], "after": after,
                            "suspect": drop and {"date": yahoo.day_to_iso(drop["day"]), "move": drop["move"] * 100}}))
     return {"symbol": symbol, "frame": frame, "code": x["code"], "name": x["name"], "sector": x["sector"],
+            "splits": (db.get("splits", symbol) or []) if frame == "daily" else [],
             "record": slim({k: v for k, v in (x["frames"][frame]["record"] or {}).items() if k != "suspect"}) or None,
             "days": steps(b.days), "closes": [neat(c, symbol) for c in b.closes],
             "rsi": [None if v is None else round(v, 1) for v in b.rsi], "lows": found}
@@ -266,6 +267,13 @@ def main(target):
         if len(engine.stocks) < LEAST_BUILT * wanted:
             raise SystemExit("Too much data is missing, so the site was not updated.")
         meta["markets"][engine.market] = publish(engine, out / "data")
+    index = config.MARKETS["stocks"].index  # what dummy trades are compared with
+    try:
+        AllStocks().fetch_history(index)
+    except yahoo.DataError as e:
+        log.info("The index keeps its last saved prices. %s", e)
+    days, closes = db.load_series(index)
+    write(out / "data" / "index.json", {"days": steps(days), "closes": [round(c, 2) for c in closes]})
     code = {name: (config.HERE / (name + ".py")).read_text(encoding="utf-8") for name in IN_BROWSER}
     write(out / "data" / "code.json", code)
     write(out / "data" / "groww.json", json.loads(config.GROWW_PAGES.read_text(encoding="utf-8")))
