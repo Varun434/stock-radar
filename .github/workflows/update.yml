@@ -2,7 +2,9 @@ name: Update the dashboard
 
 on:
   schedule:
-    - cron: "23 12 * * *"   # 5:53 pm in India, after the market closes
+    # GitHub can start these late or skip one, so there are two each day, both after the market closes.
+    - cron: "7 11 * * *"    # 4:37 pm in India
+    - cron: "37 14 * * *"   # 8:07 pm in India
   workflow_dispatch:
   push:
     branches: [main]
